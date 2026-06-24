@@ -28,6 +28,17 @@ class QueryGraphState(TypedDict):
     history: list  # 历史对话记录
     is_stream: bool  # 是否流式输出标记
 
+    # MCP 数据处理分支中的中间数据
+    intent: str  # 用户意图：query（查询）/ data_change（修改数据）
+    intent_confidence: float  # LLM 对意图识别结果的置信度，范围 0~1
+    mcp_request: dict  # LLM 提取的业务操作、目标对象和参数
+    mcp_tool_name: str  # 经过服务端白名单映射后的 MCP 工具名称
+    mcp_arguments: dict  # 经过服务端校验后真正传给 MCP 的参数
+    mcp_result: dict  # MCP 标准响应解析后的业务结果
+    operation_id: str  # 数据操作唯一编号，用于确认、审计和幂等控制
+    requires_confirmation: bool  # 当前业务操作是否要求用户二次确认
+    confirmed: bool  # 用户是否已经明确确认本次数据操作
+
 
 # ========================
 # 默认状态（全部为空）
@@ -45,7 +56,16 @@ query_graph_default_state: QueryGraphState = {
     "item_names": [],
     "rewritten_query": "",
     "history": [],
-    "is_stream": False
+    "is_stream": False,
+    "intent": "query",
+    "intent_confidence": 0.0,
+    "mcp_request": {},
+    "mcp_tool_name": "",
+    "mcp_arguments": {},
+    "mcp_result": {},
+    "operation_id": "",
+    "requires_confirmation": False,
+    "confirmed": False
 }
 
 

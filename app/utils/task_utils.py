@@ -42,6 +42,7 @@ _NODE_NAME_TO_CN: Dict[str, str] = {
     "node_rerank": "重排序",
     "node_rrf": "倒排融合",
     "node_web_search_mcp": "网络搜索",
+    "node_finance_mcp_action": "企业数据处理",
     "node_search_embedding": "切片搜索",
     "node_search_embedding_hyde": "切片搜索(假设性文档)",
     "node_multi_search": "多路搜索",

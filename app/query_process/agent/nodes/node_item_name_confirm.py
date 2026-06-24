@@ -19,14 +19,104 @@ from app.core.logger import logger
 
 load_dotenv(find_dotenv())
 
+QUERY_INTENT = "query"
+DATA_CHANGE_INTENT = "data_change"
+DATA_CHANGE_CONFIDENCE_THRESHOLD = 0.70
+
+
+def step_2_normalize_intent_result(dict_content, original_query):
+    """
+    对大模型返回的意图识别结果进行统一补全和安全归一化。
+
+    大模型只负责识别意图和提取业务参数，不能直接决定 MCP 工具名称。
+    未返回意图、返回未知意图或者数据类型错误时，一律降级为 query，
+    从而保证新增能力不会改变原有 RAG 流程。
+
+    :param dict_content: 大模型解析后的字典
+    :param original_query: 用户原始问题，在 rewritten_query 缺失时作为兜底
+    :return:
+        {
+            "intent": "query | data_change",
+            "intent_confidence": 0.95,
+            "item_names": ["客户账户"],
+            "rewritten_query": "将客户10086的风险等级修改为C3",
+            "mcp_request": {
+                "operation": "update_customer_risk_level",
+                "target_id": "10086",
+                "parameters": {"risk_level": "C3"},
+                "confirmed": false,
+                "operation_id": ""
+            }
+        }
+    """
+    if not isinstance(dict_content, dict):
+        dict_content = {}
+
+    intent = dict_content.get("intent", QUERY_INTENT)
+    if intent not in {QUERY_INTENT, DATA_CHANGE_INTENT}:
+        intent = QUERY_INTENT
+
+    confidence = dict_content.get("intent_confidence", dict_content.get("confidence", 0.0))
+    try:
+        confidence = float(confidence)
+    except (TypeError, ValueError):
+        confidence = 0.0
+    confidence = max(0.0, min(confidence, 1.0))
+
+    # 数据写操作采用保守路由。置信度不足时不能进入 MCP 写分支，
+    # 而是降级到原有查询流程，由 RAG 给出知识性回答或提示用户补充信息。
+    if intent == DATA_CHANGE_INTENT and confidence < DATA_CHANGE_CONFIDENCE_THRESHOLD:
+        intent = QUERY_INTENT
+
+    item_names = dict_content.get("item_names", [])
+    if not isinstance(item_names, list):
+        item_names = []
+
+    rewritten_query = dict_content.get("rewritten_query") or original_query
+    mcp_request = dict_content.get("mcp_request", {})
+    if not isinstance(mcp_request, dict):
+        mcp_request = {}
+    if intent == QUERY_INTENT:
+        mcp_request = {}
+
+    return {
+        "intent": intent,
+        "intent_confidence": confidence,
+        "item_names": item_names,
+        "rewritten_query": rewritten_query,
+        "mcp_request": mcp_request
+    }
+
 
 def step_3_llm_item_name_and_rewrite_query(original_query, history_chats):
     """
     根据历史记录 -》 识别item_names 和 重写问题
     :param original_query: 用户原有的提问
     :param history_chats:  聊天记录
-    :return:  {  item_name = [] , rewritten_query:问题
-              }
+    :return:
+        查询意图示例：
+        {
+            "intent": "query",
+            "intent_confidence": 0.98,
+            "item_names": ["HAK 180 烫金机"],
+            "rewritten_query": "HAK 180 烫金机如何设置温度？",
+            "mcp_request": {}
+        }
+
+        数据修改意图示例：
+        {
+            "intent": "data_change",
+            "intent_confidence": 0.96,
+            "item_names": [],
+            "rewritten_query": "将客户10086的风险等级修改为C3",
+            "mcp_request": {
+                "operation": "update_customer_risk_level",
+                "target_id": "10086",
+                "parameters": {"risk_level": "C3"},
+                "confirmed": false,
+                "operation_id": ""
+            }
+        }
     """
     # 1. 准备提示词
     history_text = ""
@@ -51,10 +141,7 @@ def step_3_llm_item_name_and_rewrite_query(original_query, history_chats):
         content = content.replace("```json","").replace("```","")
     dict_content = json.loads(content)
 
-    if "item_names" not in dict_content:
-        dict_content["item_names"] = []
-    if "rewritten_query" not in dict_content:
-        dict_content["rewritten_query"] = original_query # 原提问
+    dict_content = step_2_normalize_intent_result(dict_content, original_query)
     # 4. 封装返回
     logger.info(f"已经完成问题的重写和item_name的提取！ 结果为：{dict_content}")
     return  dict_content
@@ -263,8 +350,43 @@ def node_item_name_confirm(state):
        4. 润色问题增加召回率  模型查询的时候也会更精准
     """
     item_names_and_rewritten_query = step_3_llm_item_name_and_rewrite_query(state["original_query"],history_chats)
+    intent = item_names_and_rewritten_query.get("intent", QUERY_INTENT)
+    intent_confidence = item_names_and_rewritten_query.get("intent_confidence", 0.0)
     item_names = item_names_and_rewritten_query.get("item_names",[])
     rewritten_query = item_names_and_rewritten_query.get("rewritten_query","")
+    mcp_request = item_names_and_rewritten_query.get("mcp_request", {})
+
+    # 数据修改请求直接交给新的金融 MCP 节点处理。
+    # 此处不能继续进行原有商品主体的 Milvus 确认，否则企业客户、账户、工单等
+    # 非商品对象可能会被误判为“没有匹配的商品名”，导致 MCP 分支无法执行。
+    if intent == DATA_CHANGE_INTENT:
+        state["intent"] = intent
+        state["intent_confidence"] = intent_confidence
+        state["item_names"] = item_names
+        state["rewritten_query"] = rewritten_query
+        state["mcp_request"] = mcp_request
+        state["confirmed"] = bool(mcp_request.get("confirmed", False))
+        state["operation_id"] = str(mcp_request.get("operation_id", "") or "")
+        state["history"] = history_chats
+        state.pop("answer", None)
+
+        save_chat_message(
+            session_id=state["session_id"],
+            role="user",
+            text=state["original_query"],
+            rewritten_query=rewritten_query,
+            item_names=item_names,
+            image_urls=[]
+        )
+        add_done_task(state["session_id"], sys._getframe().f_code.co_name,state["is_stream"])
+        print(f"---node_item_name_confirm---识别为数据修改意图，转入金融MCP分支")
+        return state
+
+    # 查询意图继续执行原有主体确认和 RAG 流程。
+    # 未识别出合法意图时 step_2_normalize_intent_result 会自动降级为 query。
+    state["intent"] = QUERY_INTENT
+    state["intent_confidence"] = intent_confidence
+    state["mcp_request"] = {}
     item_results = {}
     if len(item_names) > 0 :
         # 向量数据库查询 item_name
